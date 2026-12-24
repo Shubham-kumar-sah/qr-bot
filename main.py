@@ -32,14 +32,22 @@ logger = logging.getLogger(__name__)
 UPI_PATTERN = re.compile(r"^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$")
 
 
-def build_task_paragraph(task_id: int, title: str, reward: float, expiry: int, counts: dict) -> str:
+def build_channel_alert(task_id: int, title: str, reward: float, expiry: int, counts: dict) -> str:
+    mins, secs = divmod(expiry, 60)
+    return (
+        f"🚨 Task #{task_id} aa gaya hai! Jao jaldi karo.\n\n"
+        f"{title} — Reward: ₹{reward:.2f} | Timer: {mins}m {secs}s\n"
+        f"Pending: {counts['pending']} | In-Review: {counts['in_progress']} | Completed: {counts['completed']}"
+    )
+
+
+def build_bot_task_board(task_id: int, title: str, reward: float, expiry: int, counts: dict) -> str:
     mins, secs = divmod(expiry, 60)
     return (
         f"⚡ Claim Your Task #{task_id} ({title})\n\n"
-        f"Abhi pending mein {counts['pending']} task bache hain, in-review/claimed {counts['in_progress']} hain "
-        f"aur abhi tak {counts['completed']} task complete ho chuke hain (expired: {counts['expired']}). "
-        f"Har approved QR par ₹{reward:.2f} milenge aur timer {mins}m {secs}s ka hai. "
-        f"QR image yahan publicly nahi dikhegi — jo sabse pehle Claim Task dabayega, sirf usi ke DM mein QR khulega. Jaldi jaao aur claim karo!"
+        f"Pending: {counts['pending']} | In-Review: {counts['in_progress']} | Completed: {counts['completed']} | Expired: {counts['expired']}\n"
+        f"Reward: ₹{reward:.2f} | Timer: {mins}m {secs}s\n"
+        f"QR image abhi hidden hai — jo sabse pehle Claim dabayega, sirf usi ke DM mein QR khulega."
     )
 
 
@@ -214,7 +222,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if pending_action == "upload_title":
             context.user_data["draft_title"] = txt
             context.user_data["admin_action"] = "upload_photo"
-            await update.effective_message.reply_text("Ab QR image (photo) bhejein (channel mein hide rahegi, sirf first claimer ko dikhegi):")
+            await update.effective_message.reply_text("Ab QR image (photo) bhejein (channel aur bot board mein hide rahegi, sirf first claimer ko dikhegi):")
             return
 
     wd_step = context.user_data.get("wd_step")
@@ -304,7 +312,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         exp = int(await db.get_setting("expiry_seconds", "270"))
         await update.effective_message.reply_text(
             f"Pending: {counts['pending']} | In-Review: {counts['in_progress']} | Completed: {counts['completed']}\n"
-            f"Reward: ₹{reward:.2f} | Timer: {exp}s\nChannel @{CHANNEL_ID.lstrip('@')} se Claim Task dabayein."
+            f"Reward: ₹{reward:.2f} | Timer: {exp}s\nChannel @{CHANNEL_ID.lstrip('@')} ya latest task card se Claim dabayein."
         )
     elif txt == "🛠 ADMIN PANEL" and is_admin:
         await update.effective_message.reply_text("🛠 Owner / Admin Panel", reply_markup=admin_panel_kb())
@@ -329,13 +337,14 @@ async def photo_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     task = await db.create_task(title, photo_id, reward, expiry, tg_user.id)
     counts = await db.task_board_counts()
     bot_u = (await context.bot.get_me()).username
-    paragraph = build_task_paragraph(task["id"], title, reward, expiry, counts)
+    channel_text = build_channel_alert(task["id"], title, reward, expiry, counts)
+    bot_board_text = build_bot_task_board(task["id"], title, reward, expiry, counts)
 
     if ch:
         try:
             sent = await context.bot.send_message(
                 chat_id=ch,
-                text=paragraph,
+                text=channel_text,
                 reply_markup=channel_claim_kb(bot_u, task["id"]),
             )
             await db.set_channel_message_id(task["id"], sent.message_id)
@@ -343,11 +352,27 @@ async def photo_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             logger.error("Channel post failed: %s", exc)
             await update.effective_message.reply_text(f"⚠️ Task #{task['id']} DB mein save hua, par channel post fail: {exc}")
 
-    await update.effective_message.reply_text(
-        f"✅ Task #{task['id']} upload ho gaya (QR image hidden rakhi gayi hai).\n\n{paragraph}",
-        reply_markup=task_claim_kb(task["id"]),
-    )
-    await send_audit(context, f"📤 Task #{task['id']} uploaded by {tg_user.id} -> channel {ch}")
+    # Har approved user ke bot DM mein task card bhejo (QR image ke bina)
+    uids = await db.get_approved_user_ids()
+    delivered = 0
+    for uid in uids:
+        try:
+            await context.bot.send_message(
+                chat_id=uid,
+                text=bot_board_text,
+                reply_markup=task_claim_kb(task["id"]),
+            )
+            delivered += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            pass
+
+    if tg_user.id not in uids:
+        await update.effective_message.reply_text(
+            f"✅ Task #{task['id']} upload ho gaya (QR hidden).\n\n{bot_board_text}",
+            reply_markup=task_claim_kb(task["id"]),
+        )
+    await send_audit(context, f"📤 Task #{task['id']} uploaded by {tg_user.id} -> channel {ch}, bot DMs: {delivered}")
 
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
