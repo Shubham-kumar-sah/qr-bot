@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -27,6 +28,19 @@ from keyboards import (
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+UPI_PATTERN = re.compile(r"^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$")
+
+
+def build_task_paragraph(task_id: int, title: str, reward: float, expiry: int, counts: dict) -> str:
+    mins, secs = divmod(expiry, 60)
+    return (
+        f"⚡ Claim Your Task #{task_id} ({title})\n\n"
+        f"Abhi pending mein {counts['pending']} task bache hain, in-review/claimed {counts['in_progress']} hain "
+        f"aur abhi tak {counts['completed']} task complete ho chuke hain (expired: {counts['expired']}). "
+        f"Har approved QR par ₹{reward:.2f} milenge aur timer {mins}m {secs}s ka hai. "
+        f"QR image yahan publicly nahi dikhegi — jo sabse pehle Claim Task dabayega, sirf usi ke DM mein QR khulega. Jaldi jaao aur claim karo!"
+    )
 
 
 async def send_audit(context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
@@ -107,12 +121,18 @@ async def handle_claim_logic(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await context.bot.send_photo(
             chat_id=uid,
             photo=task["media_file_id"],
-            caption=f"✅ Task #{tid} ({task['title']}) claimed!\n💰 Reward: ₹{float(task['reward_amount']):.2f}\nComplete karke Submit karein.",
+            caption=(
+                f"✅ Task #{tid} ({task['title']}) sirf aapko mila hai!\n"
+                f"💰 Reward: ₹{float(task['reward_amount']):.2f}\n"
+                f"Complete karke neeche Submit for Approval dabayein."
+            ),
             reply_markup=submit_task_kb(tid),
         )
+        if update.callback_query:
+            await update.callback_query.answer("✅ QR aapke DM mein bhej diya gaya hai!", show_alert=False)
         return
     else:
-        msg = "⚠️ This QR is already taken"
+        msg = "⚠️ Kisi aur ne pehle hi Claim kar liya hai, ab ye QR locked/taken hai."
 
     if update.callback_query:
         await update.callback_query.answer(msg, show_alert=True)
@@ -194,24 +214,43 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if pending_action == "upload_title":
             context.user_data["draft_title"] = txt
             context.user_data["admin_action"] = "upload_photo"
-            await update.effective_message.reply_text("Ab QR image (photo) bhejein:")
+            await update.effective_message.reply_text("Ab QR image (photo) bhejein (channel mein hide rahegi, sirf first claimer ko dikhegi):")
             return
 
-    if context.user_data.get("awaiting_wd"):
-        context.user_data.pop("awaiting_wd", None)
+    wd_step = context.user_data.get("wd_step")
+    if wd_step == "amount":
         try:
             amt = float(txt)
         except ValueError:
-            await update.effective_message.reply_text("Valid number likhein.")
+            await update.effective_message.reply_text("Valid amount likhein (e.g. 50):")
             return
-        ok, msg, wid = await db.request_withdrawal(tg_user.id, amt)
+        min_w = float(await db.get_setting("min_withdrawal", "50.0"))
+        if amt < min_w:
+            await update.effective_message.reply_text(f"Minimum withdrawal ₹{min_w:.2f} hai. Dobara amount likhein:")
+            return
+        if amt > float(user["balance"]):
+            await update.effective_message.reply_text(f"Balance sirf ₹{float(user['balance']):.2f} hai. Kam amount likhein:")
+            return
+        context.user_data["wd_amount"] = amt
+        context.user_data["wd_step"] = "upi"
+        await update.effective_message.reply_text("Ab apni UPI ID bhejein (e.g. name@okaxis ya number@ybl):")
+        return
+
+    if wd_step == "upi":
+        upi_id = txt.lower()
+        if not UPI_PATTERN.match(upi_id):
+            await update.effective_message.reply_text("Sahi UPI ID likhein (e.g. name@upi, name@okicici, 9876543210@ybl):")
+            return
+        amt = float(context.user_data.pop("wd_amount", 0.0))
+        context.user_data.pop("wd_step", None)
+        ok, msg, wid = await db.request_withdrawal(tg_user.id, amt, upi_id)
         await update.effective_message.reply_text(msg)
         if ok and wid:
-            await send_audit(context, f"🟠 Withdrawal #{wid} by {tg_user.id} (@{tg_user.username}) for ₹{amt:.2f}")
+            await send_audit(context, f"🟠 Withdrawal #{wid} by {tg_user.id} (@{tg_user.username}) ₹{amt:.2f} | UPI: {upi_id}")
             await notify_admins(
                 context,
                 db,
-                f"💸 Withdrawal Request #{wid}\nUser: {tg_user.id} (@{tg_user.username})\nAmount: ₹{amt:.2f}",
+                f"💸 Withdrawal Request #{wid}\nUser: {tg_user.id} (@{tg_user.username})\nAmount: ₹{amt:.2f}\nUPI ID: `{upi_id}`",
                 reply_markup=wd_review_kb(wid),
             )
         return
@@ -223,8 +262,8 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif txt == "🔄 REFRESH":
         await render_dashboard(update, context, db, user)
     elif txt == "Get QR":
-        await update.effective_message.reply_text("📥 Get QR\n\nIf a QR is available, use the Make Payment button from the latest QR task.")
-    elif txt in ("Balance",):
+        await update.effective_message.reply_text("📥 Get QR\n\nQR publicly nahi dikhta. Latest task board se Claim Task dabayein; first claimer ko DM mein QR milega.")
+    elif txt == "Balance":
         reward = float(await db.get_setting("reward_per_task", "25.0"))
         min_w = float(await db.get_setting("min_withdrawal", "50.0"))
         await update.effective_message.reply_text(
@@ -235,8 +274,8 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if float(user["balance"]) < min_w:
             await update.effective_message.reply_text(f"Balance ₹{float(user['balance']):.2f} hai. Minimum withdrawal ₹{min_w:.2f} chahiye.")
         else:
-            context.user_data["awaiting_wd"] = True
-            await update.effective_message.reply_text(f"Enter withdrawal amount (min ₹{min_w:.2f}, max: unlimited):")
+            context.user_data["wd_step"] = "amount"
+            await update.effective_message.reply_text(f"Enter withdrawal amount (min ₹{min_w:.2f}):")
     elif txt in ("History", "🟡 HISTORY"):
         h = await db.user_history(tg_user.id)
         recent = "\n".join(f"• {r[0]}: {float(r[1]):+.2f}" for r in h["recent"]) or "No activity found yet."
@@ -260,7 +299,13 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await notify_admins(context, db, f"🙋 User {tg_user.id} (@{tg_user.username}) requested a QR task.")
         await update.effective_message.reply_text("Admin ko task request bhej di gayi hai.")
     elif txt == "🔵 CLAIM TASK":
-        await update.effective_message.reply_text(f"Latest QR @{CHANNEL_ID.lstrip('@')} mein aata hai; wahan Claim button dabayein.")
+        counts = await db.task_board_counts()
+        reward = float(await db.get_setting("reward_per_task", "25.0"))
+        exp = int(await db.get_setting("expiry_seconds", "270"))
+        await update.effective_message.reply_text(
+            f"Pending: {counts['pending']} | In-Review: {counts['in_progress']} | Completed: {counts['completed']}\n"
+            f"Reward: ₹{reward:.2f} | Timer: {exp}s\nChannel @{CHANNEL_ID.lstrip('@')} se Claim Task dabayein."
+        )
     elif txt == "🛠 ADMIN PANEL" and is_admin:
         await update.effective_message.reply_text("🛠 Owner / Admin Panel", reply_markup=admin_panel_kb())
 
@@ -282,17 +327,15 @@ async def photo_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     ch = await db.get_setting("channel_id", CHANNEL_ID)
 
     task = await db.create_task(title, photo_id, reward, expiry, tg_user.id)
+    counts = await db.task_board_counts()
     bot_u = (await context.bot.get_me()).username
+    paragraph = build_task_paragraph(task["id"], title, reward, expiry, counts)
 
     if ch:
         try:
-            sent = await context.bot.send_photo(
+            sent = await context.bot.send_message(
                 chat_id=ch,
-                photo=photo_id,
-                caption=(
-                    f"✦ TASK #{task['id']} ✦\n{title}\n🔔 TASK AVAILABLE\n"
-                    f"💰 REWARD: ₹{reward:.2f}\n⏳ EXPIRES IN: {expiry // 60}m {expiry % 60}s"
-                ),
+                text=paragraph,
                 reply_markup=channel_claim_kb(bot_u, task["id"]),
             )
             await db.set_channel_message_id(task["id"], sent.message_id)
@@ -300,9 +343,8 @@ async def photo_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             logger.error("Channel post failed: %s", exc)
             await update.effective_message.reply_text(f"⚠️ Task #{task['id']} DB mein save hua, par channel post fail: {exc}")
 
-    await update.effective_message.reply_photo(
-        photo=photo_id,
-        caption=f"✅ Task #{task['id']} published (₹{reward:.2f}, {expiry}s).",
+    await update.effective_message.reply_text(
+        f"✅ Task #{task['id']} upload ho gaya (QR image hidden rakhi gayi hai).\n\n{paragraph}",
         reply_markup=task_claim_kb(task["id"]),
     )
     await send_audit(context, f"📤 Task #{task['id']} uploaded by {tg_user.id} -> channel {ch}")
@@ -330,7 +372,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await q.answer("Submission possible nahi hai.", show_alert=True)
             return
         await q.answer("Submitted!")
-        await q.edit_message_caption(caption=(q.message.caption or "") + "\n\n⏳ Waiting for approval admin approval")
+        await q.edit_message_caption(caption=(q.message.caption or "") + "\n\n⏳ Waiting for admin approval")
         await notify_admins(
             context,
             db,
@@ -378,7 +420,11 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         ok, msg, info = await db.review_withdrawal(wid, op == "w_paid", actor_id)
         await q.edit_message_text(msg)
         if ok and info:
-            await context.bot.send_message(chat_id=info["user_id"], text=f"Withdrawal #{wid} status: {'PAID' if op == 'w_paid' else 'REJECTED & REFUNDED'}.")
+            upi_txt = info.get("upi_id") or "N/A"
+            await context.bot.send_message(
+                chat_id=info["user_id"],
+                text=f"Withdrawal #{wid} (₹{float(info['amount']):.2f} -> {upi_txt}) status: {'PAID' if op == 'w_paid' else 'REJECTED & REFUNDED'}.",
+            )
             await send_audit(context, f"💸 WD #{wid} processed by {actor_id}: {msg}")
         return
 
@@ -411,14 +457,18 @@ async def expiry_watcher(context: ContextTypes.DEFAULT_TYPE) -> None:
     db: Database = context.bot_data["db"]
     expired_tasks = await db.expire_due_tasks()
     ch = await db.get_setting("channel_id", CHANNEL_ID)
+    counts = await db.task_board_counts()
     for t in expired_tasks:
         await send_audit(context, f"⏳ Task #{t['id']} expired.")
         if ch and t.get("channel_message_id"):
             try:
-                await context.bot.edit_message_caption(
+                await context.bot.edit_message_text(
                     chat_id=ch,
                     message_id=t["channel_message_id"],
-                    caption=f"⏳ EXPIRY: Task #{t['id']} ({t['title']}) — This QR is expired",
+                    text=(
+                        f"⏳ Expired: Task #{t['id']} ({t['title']})\n"
+                        f"Pending: {counts['pending']} | In-Review: {counts['in_progress']} | Completed: {counts['completed']}"
+                    ),
                 )
             except Exception:
                 pass
