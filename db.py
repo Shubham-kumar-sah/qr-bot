@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS withdrawals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(telegram_id),
     amount REAL NOT NULL,
+    upi_id TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
     reviewed_by INTEGER,
     created_at TEXT NOT NULL
@@ -98,6 +99,11 @@ class Database:
     async def init(self) -> None:
         async with aiosqlite.connect(self.path) as db:
             await db.executescript(SCHEMA_SQL)
+            cur = await db.execute("PRAGMA table_info(withdrawals)")
+            cols = {r[1] for r in await cur.fetchall()}
+            if "upi_id" not in cols:
+                await db.execute("ALTER TABLE withdrawals ADD COLUMN upi_id TEXT NOT NULL DEFAULT ''")
+
             ts = now_iso()
             defaults = [
                 ("reward_per_task", "25.0"),
@@ -226,8 +232,7 @@ class Database:
                     row = await cur.fetchone()
                     if row:
                         role = "admin" if make_admin else "user"
-                        status = "approved" if make_admin else "approved"
-                        await db.execute("UPDATE users SET role=?, status=?, updated_at=? WHERE telegram_id=?", (role, status, ts, uid))
+                        await db.execute("UPDATE users SET role=?, status='approved', updated_at=? WHERE telegram_id=?", (role, ts, uid))
                         msg = f"User {uid} ab {'ADMIN' if make_admin else 'USER'} hai."
                     elif make_admin:
                         await db.execute("INSERT OR REPLACE INTO pending_admins (handle_or_id, role, created_at) VALUES (?, 'admin', ?)", (str(uid), ts))
@@ -448,14 +453,14 @@ class Database:
                 await db.commit()
                 return rows
 
-    async def request_withdrawal(self, user_id: int, amount: float) -> tuple[bool, str, int | None]:
+    async def request_withdrawal(self, user_id: int, amount: float, upi_id: str) -> tuple[bool, str, int | None]:
         ts = now_iso()
         min_w = float(await self.get_setting("min_withdrawal", "50.0"))
         max_w_raw = await self.get_setting("max_withdrawal", "unlimited")
         if amount < min_w:
-            return False, f"Minimum withdrawal ₹{min_w:.2f} hai."
+            return False, f"Minimum withdrawal ₹{min_w:.2f} hai.", None
         if max_w_raw != "unlimited" and amount > float(max_w_raw):
-            return False, f"Maximum withdrawal ₹{float(max_w_raw):.2f} hai."
+            return False, f"Maximum withdrawal ₹{float(max_w_raw):.2f} hai.", None
 
         async with self._lock:
             async with aiosqlite.connect(self.path) as db:
@@ -464,12 +469,12 @@ class Database:
                 row = await cur.fetchone()
                 if not row or float(row[0]) < amount:
                     await db.rollback()
-                    return False, "Balance kam hai."
+                    return False, "Balance kam hai.", None
                 new_bal = round(float(row[0]) - amount, 2)
                 await db.execute("UPDATE users SET balance=?, updated_at=? WHERE telegram_id=?", (new_bal, ts, user_id))
                 wcur = await db.execute(
-                    "INSERT INTO withdrawals (user_id, amount, status, created_at) VALUES (?, ?, 'pending', ?)",
-                    (user_id, amount, ts),
+                    "INSERT INTO withdrawals (user_id, amount, upi_id, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+                    (user_id, amount, upi_id, ts),
                 )
                 wid = wcur.lastrowid
                 await db.execute(
@@ -478,10 +483,10 @@ class Database:
                 )
                 await db.execute(
                     "INSERT INTO audit_logs (actor_id, action, target_id, details, created_at) VALUES (?, 'withdrawal_req', ?, ?, ?)",
-                    (user_id, str(wid), f"amount={amount:.2f}", ts),
+                    (user_id, str(wid), f"amount={amount:.2f}, upi={upi_id}", ts),
                 )
                 await db.commit()
-                return True, f"Withdrawal #{wid} (₹{amount:.2f}) pending mein daal diya gaya.", wid
+                return True, f"Withdrawal #{wid} (₹{amount:.2f} -> {upi_id}) pending mein daal diya gaya.", wid
 
     async def review_withdrawal(self, wid: int, mark_paid: bool, actor_id: int) -> tuple[bool, str, dict | None]:
         ts = now_iso()
@@ -507,18 +512,26 @@ class Database:
                     )
                 await db.execute(
                     "INSERT INTO audit_logs (actor_id, action, target_id, details, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (actor_id, f"withdrawal_{status}", str(wid), f"user={wd['user_id']}, amt={wd['amount']}", ts),
+                    (actor_id, f"withdrawal_{status}", str(wid), f"user={wd['user_id']}, amt={wd['amount']}, upi={wd['upi_id']}", ts),
                 )
                 await db.commit()
                 return True, f"Withdrawal #{wid} {status}.", dict(wd)
 
-    async def live_stats(self) -> dict:
+    async def task_board_counts(self) -> dict:
         ts = now_iso()
         async with aiosqlite.connect(self.path) as db:
+            pending = (await (await db.execute("SELECT COUNT(*) FROM tasks WHERE status='open' AND expires_at > ?", (ts,))).fetchone())[0]
+            in_progress = (await (await db.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('claimed','submitted')")).fetchone())[0]
+            completed = (await (await db.execute("SELECT COUNT(*) FROM tasks WHERE status='approved'")).fetchone())[0]
+            expired = (await (await db.execute("SELECT COUNT(*) FROM tasks WHERE status='expired'")).fetchone())[0]
+            return {"pending": pending, "in_progress": in_progress, "completed": completed, "expired": expired}
+
+    async def live_stats(self) -> dict:
+        counts = await self.task_board_counts()
+        async with aiosqlite.connect(self.path) as db:
             w = (await (await db.execute("SELECT COUNT(*) FROM users WHERE status='approved' AND is_online=1")).fetchone())[0]
-            t = (await (await db.execute("SELECT COUNT(*) FROM tasks WHERE status='open' AND expires_at > ?", (ts,))).fetchone())[0]
             pub = await self.get_setting("publisher_online", "1")
-            return {"workers_online": w, "tasks_available": t, "publisher_online": pub == "1"}
+            return {"workers_online": w, "tasks_available": counts["pending"], "publisher_online": pub == "1"}
 
     async def user_history(self, user_id: int) -> dict:
         async with aiosqlite.connect(self.path) as db:
